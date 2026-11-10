@@ -4,7 +4,7 @@ import numpy as np
 import argparse
 import os
 import json
-from datetime import datetime
+from datetime import date, datetime
 from torch.optim import Adam
 from torch.optim.lr_scheduler import LinearLR, ExponentialLR, PolynomialLR
 from torch.distributions import Categorical
@@ -144,14 +144,18 @@ def train(args):
     random.seed(args.seed)
     np.random.seed(args.seed)
 
-    device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-    if args.instrument == 'sp500':
-        QLIB_PATH = '/your_path/data/qlib_data/us_data_qlib'
-    else:    
-        QLIB_PATH = '/your_path/data/qlib_data/cn_data_rolling'
-    # Initialize StockData and target expression
-    data = StockData(instrument=args.instrument, start_time='2010-01-01', end_time='2016-12-31', qlib_path=QLIB_PATH)
-    data_test = StockData(instrument=args.instrument, start_time='2018-01-01', end_time='2020-12-31', qlib_path=QLIB_PATH)
+    device = torch.device(args.device or ('cuda:0' if torch.cuda.is_available() else 'cpu'))
+    qlib_dir = args.qlib_dir or os.environ.get('ALPHASAGE_QLIB_DIR')
+    if not qlib_dir:
+        raise ValueError('Set ALPHASAGE_QLIB_DIR or pass --qlib_dir')
+    train_start, train_end, valid_start, valid_end = map(date.fromisoformat, (
+        args.train_start, args.train_end, args.validation_start, args.validation_end))
+    if not train_start <= train_end < valid_start <= valid_end:
+        raise ValueError('Training and validation dates must be ordered and disjoint')
+    data = StockData(args.instrument, args.train_start, args.train_end, qlib_path=qlib_dir,
+                     device=device, label_horizon=20)
+    data_test = StockData(args.instrument, args.validation_start, args.validation_end,
+                          qlib_path=qlib_dir, device=device, label_horizon=20)
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -20) / close - 1
     
@@ -203,11 +207,14 @@ def train(args):
         f'pool_{args.pool_capacity}',
         f'gfn_{args.encoder_type}_{args.instrument}_{args.pool_capacity}_{args.seed}-{args.entropy_coef}-{args.entropy_temperature}-{args.mask_dropout_prob}-{args.ssl_weight}-{args.nov_weight}-{args.weight_decay_type}-{args.final_weight_ratio}'
     )
+    if args.output_dir:
+        log_dir = args.output_dir
     os.makedirs(log_dir, exist_ok=True)
     logger = GFNLogger(pf, pool, log_dir, data_test, target)
 
     # Training loop
     losses = []
+    updates = 0
     minibatch_loss = 0
     update_freq = args.update_freq
     n_episodes = args.n_episodes
@@ -248,6 +255,7 @@ def train(args):
             losses.append(minibatch_loss.item())
             minibatch_loss.backward()
             optimizer.step()
+            updates += 1
             optimizer.zero_grad()
             minibatch_loss = 0
 
@@ -266,10 +274,18 @@ def train(args):
         weight_scheduler.step()
 
     logger.close()
+    print(f"Optimizer updates: {updates}")
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--qlib_dir')
+    parser.add_argument('--device')
+    parser.add_argument('--train_start', default='2010-01-01')
+    parser.add_argument('--train_end', default='2016-12-31')
+    parser.add_argument('--validation_start', default='2018-01-01')
+    parser.add_argument('--validation_end', default='2020-12-31')
+    parser.add_argument('--output_dir')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--instrument', type=str, default='csi300')
     parser.add_argument('--pool_capacity', type=int, default=10)

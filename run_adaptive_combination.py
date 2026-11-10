@@ -5,6 +5,7 @@ from alphagen_generic.features import *
 from alphagen.data.expression import *
 from typing import Tuple, List, Union
 import json
+from pathlib import Path
 import argparse
 from datetime import datetime
 import pandas as pd
@@ -288,11 +289,12 @@ def run(args):
         assert window == 'inf'
         window = float('inf')
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(args.cuda)
-    if args.instruments == 'sp500':
-        QLIB_PATH = '/your_path/data/qlib_data/us_data_qlib'
-    else:
-        QLIB_PATH = '/your_path/data/qlib_data/cn_data_rolling'
+    device = torch.device(f'cuda:{args.cuda}')
+    qlib_dir = args.qlib_dir or os.environ.get('ALPHASAGE_QLIB_DIR')
+    if not qlib_dir:
+        raise ValueError('Set ALPHASAGE_QLIB_DIR or pass --qlib_dir')
+    if args.validation_only and args.use_weights:
+        raise ValueError('--validation_only requires adaptive combination')
     # 1. Define Target and Load Data
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -args.label_days) / close - 1
@@ -303,18 +305,13 @@ def run(args):
     test_start_time = f'{args.train_end_year + 2}-01-01'
     test_end_time = f'{args.train_end_year + 4}-12-31'
 
-    data_all = StockData(instrument=args.instruments,
-                         start_time='2010-01-01',
-                         end_time=test_end_time,
-                         qlib_path=QLIB_PATH)
-    data_valid = StockData(instrument=args.instruments,
-                           start_time=valid_start_time,
-                           end_time=valid_end_time,
-                           qlib_path=QLIB_PATH)
-    data_test = StockData(instrument=args.instruments,
-                          start_time=test_start_time,
-                          end_time=test_end_time,
-                          qlib_path=QLIB_PATH)
+    horizon = args.label_days if args.validation_only else 0
+    stock_options = dict(qlib_path=qlib_dir, device=device, label_horizon=horizon)
+    data_all = StockData(args.instruments, args.history_start,
+                         valid_end_time if args.validation_only else test_end_time, **stock_options)
+    data_valid = StockData(args.instruments, valid_start_time, valid_end_time, **stock_options)
+    data_test = None if args.validation_only else StockData(
+        args.instruments, test_start_time, test_end_time, **stock_options)
 
     # 2. Load expressions and convert to tensor
     print(f"Loading expressions from {args.expressions_file}...")
@@ -323,10 +320,10 @@ def run(args):
 
     if args.use_weights:
         fct_tensor = exprs2tensor(expressions, data_test, normalize=True)
-        weights = torch.tensor(weights).cuda()
+        weights = torch.tensor(weights).to(device)
         fct_tensor = fct_tensor @ weights
         tgt_tensor = exprs2tensor([target], data_test, normalize=False)
-        test_results, ret_s = get_tensor_metrics(fct_tensor.cuda(), tgt_tensor.cuda())
+        test_results, ret_s = get_tensor_metrics(fct_tensor.to(device), tgt_tensor.to(device))
         ret_s = ret_s.cpu().numpy()
         save_path = os.path.join(os.path.dirname(args.expressions_file), 'ret_s.npy')
         np.save(save_path, ret_s)
@@ -372,9 +369,10 @@ def run(args):
 
         # 4. Main adaptive combination loop
         pred_list = []
+        factor_counts = []
         shift = args.label_days + 1  # To avoid lookahead bias
         
-        valid_test_days = data_valid.n_days + data_test.n_days
+        valid_test_days = data_valid.n_days + (data_test.n_days if data_test is not None else 0)
         start_day = len(fct_tensor) - valid_test_days
         
         print("Starting adaptive combination process...")
@@ -427,6 +425,8 @@ def run(args):
             # Remove linearly dependent rows (samples) for speed  
             x, y, to_pred, selected_rows = remove_linearly_dependent_rows(x, y, to_pred, tol=args.linear_dep_tol)
             
+            factor_counts.append(x.shape[1])
+
             # Add constant for intercept
             ones = torch.ones_like(x[..., 0:1])
             x = torch.cat([x, ones], dim=-1)
@@ -469,8 +469,25 @@ def run(args):
         tgt_test = tgt_tensor[start_day + data_valid.n_days :, :, 0]
         
         # Calculate metrics
-        valid_results, _ = get_tensor_metrics(pred_valid.cuda(), tgt_valid.cuda())
-        test_results, ret_s = get_tensor_metrics(pred_test.cuda(), tgt_test.cuda())
+        valid_results, _ = get_tensor_metrics(pred_valid.to(device), tgt_valid.to(device))
+        if args.validation_only:
+            all_dates = data_all._dates[data_all.max_backtrack_days:-data_all.max_future_days]
+            validation_dates = data_valid._dates[data_valid.max_backtrack_days:-data_valid.max_future_days]
+            if not all_dates[start_day:].equals(validation_dates):
+                raise ValueError('Validation predictions do not align with the Qlib calendar')
+            metrics = {'ic': valid_results['ic'], 'rank_ic': valid_results['ric'],
+                       'sessions': len(pred_valid), 'selected_factor_counts': factor_counts,
+                       'dates': validation_dates.strftime('%Y-%m-%d').tolist(),
+                       'instruments': data_all._stock_ids.tolist()}
+            if not np.isfinite([metrics['ic'], metrics['rank_ic']]).all():
+                raise ValueError('Non-finite validation metrics')
+            output = Path(args.output_dir)
+            output.mkdir(parents=True, exist_ok=True)
+            torch.save(pred_valid.cpu(), output / 'predictions.pt')
+            (output / 'validation.json').write_text(json.dumps(metrics, indent=2) + '\n')
+            print(f"Validation IC: {metrics['ic']:.8f}; Rank IC: {metrics['rank_ic']:.8f}")
+            return
+        test_results, ret_s = get_tensor_metrics(pred_test.to(device), tgt_test.to(device))
         ret_s = ret_s.cpu().numpy()
         save_path = os.path.join(os.path.dirname(args.expressions_file), 'ret_s.npy')
         np.save(save_path, ret_s)
@@ -495,6 +512,10 @@ def run(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--qlib_dir')
+    parser.add_argument('--history_start', default='2010-01-01')
+    parser.add_argument('--validation_only', action='store_true')
+    parser.add_argument('--output_dir', default='out/adaptive-validation')
     parser.add_argument('--expressions_file', type=str, required=True,
                         help='Path to a JSON file containing a list of alpha expressions.')
     parser.add_argument('--instruments', type=str, default='csi300')
