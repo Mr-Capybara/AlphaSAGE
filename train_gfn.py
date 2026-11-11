@@ -158,6 +158,9 @@ def train(args):
                           qlib_path=qlib_dir, device=device, label_horizon=20)
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -20) / close - 1
+    if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+        from alphax_benchmark.data import target as benchmark_target
+        target = benchmark_target(target)
     
     # Initialize AlphaPoolGFN
     pool = AlphaPoolGFN(capacity=args.pool_capacity, stock_data=data, target=target)
