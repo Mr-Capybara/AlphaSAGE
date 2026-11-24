@@ -17,7 +17,7 @@ def _build_graph_from_rpn(token_ids: list[int], token_embedding_layer: nn.Embedd
         if tid == beg_token_id:
             tokens.append(BEG_TOKEN)
         else:
-            tokens.append(action2token(tid))
+            tokens.append(action2token(tid - 1))
     
     edges = []
     edge_types = []
@@ -30,6 +30,8 @@ def _build_graph_from_rpn(token_ids: list[int], token_embedding_layer: nn.Embedd
     PAIR_ROLLING_OPS = ['TsCov', 'TsCorr']
 
     for j, token in enumerate(tokens):
+        if token == BEG_TOKEN:
+            continue  # Context node, never an expression operand.
         if isinstance(token, OperatorToken):
             op = token.operator
             n_args = op.n_args()
