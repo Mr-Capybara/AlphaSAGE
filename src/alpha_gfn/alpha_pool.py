@@ -19,6 +19,7 @@ class AlphaPoolGFN(AlphaPool):
         ssl_tau: float = 0.1
     ):
         super().__init__(capacity, stock_data, target)
+        self.plan9_counts = {"candidates": 0, "accepted": 0}
         self.ic_mut_threshold = ic_mut_threshold
         self.ssl_k = ssl_k  # K for k-nearest neighbors
         self.ssl_tau = ssl_tau  # Temperature parameter for similarity weight
@@ -26,6 +27,7 @@ class AlphaPoolGFN(AlphaPool):
         self.embeddings: List[Optional[Tensor]] = [None for _ in range(capacity + 1)]
 
     def try_new_expr(self, expr: Expression, embedding: Optional[Tensor] = None) -> Tuple[float, float]:
+        self.plan9_counts["candidates"] += 1
         value = self._normalize_by_day(expr.evaluate(self.data))
         ic_ret, ic_mut = self._calc_ics(value, ic_mut_threshold=0.99)
         if ic_ret is None or ic_mut is None:
@@ -64,6 +66,7 @@ class AlphaPoolGFN(AlphaPool):
         ic_mut: List[float],
         embedding: Optional[Tensor] = None
     ):
+        self.plan9_counts["accepted"] += 1
         # Call parent method to handle standard factor storage
         super()._add_factor(expr, value, ic_ret, ic_mut)
         # Store the embedding for the newly added factor

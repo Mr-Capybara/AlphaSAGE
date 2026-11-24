@@ -276,6 +276,9 @@ def train(args):
         # Step the weight scheduler at the end of each episode
         weight_scheduler.step()
 
+    with open(os.path.join(log_dir, 'training_diagnostics.json'), 'w') as stream:
+        json.dump({'episodes': n_episodes, 'optimizer_updates': updates,
+                   'pool_size': pool.size, 'pool_counts': pool.plan9_counts}, stream, indent=2)
     logger.close()
     print(f"Optimizer updates: {updates}")
 
